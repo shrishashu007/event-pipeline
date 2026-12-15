@@ -17,6 +17,7 @@ import com.engagement.pipeline.processing.InMemoryTenantDirectory;
 import com.engagement.pipeline.processing.ProcessingResult;
 import com.engagement.pipeline.retry.ManualRetryTimer;
 import com.engagement.pipeline.retry.RetryPolicy;
+import com.engagement.pipeline.stats.PipelineStats;
 import com.engagement.pipeline.store.InMemoryEventStore;
 import java.time.Clock;
 import java.time.Duration;
@@ -49,6 +50,7 @@ class ReplayTest {
     private final EventProcessor enriching =
             new EnrichingEventProcessor(new InMemoryTenantDirectory(Map.of("acme", CONFIG)), store);
     private final DeadLetterQueue deadLetters = new DeadLetterQueue();
+    private final PipelineStats stats = new PipelineStats(Clock.systemUTC(), Duration.ofSeconds(60));
     private final List<ExecutorService> pools = new ArrayList<>();
 
     @AfterEach
@@ -64,7 +66,7 @@ class ReplayTest {
 
     private EventPipeline pipeline(EventProcessor processor, int maxPending) {
         return new EventPipeline(pool(2), ManualRetryTimer.immediate(), processor,
-                RetryPolicy.defaults(new Random(7)), deadLetters, Clock.fixed(NOW, ZoneOffset.UTC), maxPending);
+                RetryPolicy.defaults(new Random(7)), deadLetters, stats, Clock.fixed(NOW, ZoneOffset.UTC), maxPending);
     }
 
     private static EngagementEvent event(String customerId, String eventId) {

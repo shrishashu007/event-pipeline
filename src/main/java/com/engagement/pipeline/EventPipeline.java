@@ -12,6 +12,8 @@ import com.engagement.pipeline.processing.Outcome;
 import com.engagement.pipeline.processing.ProcessingResult;
 import com.engagement.pipeline.retry.RetryPolicy;
 import com.engagement.pipeline.retry.RetryTimer;
+import com.engagement.pipeline.stats.PipelineStats;
+import com.engagement.pipeline.stats.StatsSnapshot;
 import java.lang.System.Logger.Level;
 import java.time.Clock;
 import java.time.Duration;
@@ -49,6 +51,7 @@ public final class EventPipeline {
     private final EventProcessor processor;
     private final RetryPolicy retryPolicy;
     private final DeadLetterQueue deadLetters;
+    private final PipelineStats stats;
     private final Clock clock;
     private final int maxPending;
 
@@ -68,6 +71,7 @@ public final class EventPipeline {
             EventProcessor processor,
             RetryPolicy retryPolicy,
             DeadLetterQueue deadLetters,
+            PipelineStats stats,
             Clock clock,
             int maxPending) {
         this.workers = Objects.requireNonNull(workers, "workers");
@@ -75,6 +79,7 @@ public final class EventPipeline {
         this.processor = Objects.requireNonNull(processor, "processor");
         this.retryPolicy = Objects.requireNonNull(retryPolicy, "retryPolicy");
         this.deadLetters = Objects.requireNonNull(deadLetters, "deadLetters");
+        this.stats = Objects.requireNonNull(stats, "stats");
         this.clock = Objects.requireNonNull(clock, "clock");
         if (maxPending < 1) {
             throw new IllegalArgumentException("maxPending must be at least 1, was " + maxPending);
@@ -97,6 +102,8 @@ public final class EventPipeline {
             release();
             return SubmitResult.shuttingDown();
         }
+        // Counted before it joins the lane, so a worker can't start it before it is counted as queued.
+        stats.onAccepted();
         long sequence = enqueue(LaneKey.of(event), lane -> lane.add(event, nextSequence::getAndIncrement));
         return SubmitResult.accepted(sequence);
     }
@@ -123,6 +130,7 @@ public final class EventPipeline {
             return ReplayResult.NOT_FOUND;
         }
         AcceptedEvent event = taken.get().event();
+        stats.onReplayed();
         enqueue(LaneKey.of(event.event()), lane -> lane.addAccepted(event));
         return ReplayResult.REPLAYED;
     }
@@ -151,6 +159,11 @@ public final class EventPipeline {
                     entry.id(), entry.event().event().tenantId(), entry.event().event().eventId());
         }
         return new ShutdownReport(completed, unfinished, lost);
+    }
+
+    /** The live numbers. Exact once nothing is moving; may disagree briefly while events are in progress. */
+    public StatsSnapshot stats() {
+        return stats.snapshot(deadLetters.size());
     }
 
     /** Events accepted but not yet finished, including those waiting to retry. */
@@ -231,6 +244,9 @@ public final class EventPipeline {
     private void runFront(Lane lane) {
         // Read under the lane's lock, then process with no lock held, so new events can join the lane meanwhile.
         Lane.Attempt attempt = lane.startAttempt();
+        if (attempt.number() == 1) {
+            stats.onFirstAttemptStarted();
+        }
         ProcessingResult result = process(attempt);
 
         if (result.outcome() == Outcome.TEMPORARY_FAILURE && scheduleRetry(lane, attempt)) {
@@ -241,6 +257,8 @@ public final class EventPipeline {
         if (result.outcome().isFailure()) {
             deadLetter(attempt, result);
         }
+        // Before finish(), so that once nothing is pending, the stats are already settled.
+        stats.onFinished(result.outcome(), attempt.event().event().channel());
         finish(lane);
     }
 
@@ -262,6 +280,7 @@ public final class EventPipeline {
         }
         try {
             retryTimer.schedule(wait.get(), () -> handToPool(lane));
+            stats.onRetryScheduled();
             return true;
         } catch (RuntimeException e) {
             // Without a timer the lane would be stuck, so give up on the event instead.

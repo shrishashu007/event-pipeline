@@ -16,6 +16,7 @@ import com.engagement.pipeline.processing.Outcome;
 import com.engagement.pipeline.processing.ProcessingResult;
 import com.engagement.pipeline.retry.ManualRetryTimer;
 import com.engagement.pipeline.retry.RetryPolicy;
+import com.engagement.pipeline.stats.PipelineStats;
 import com.engagement.pipeline.store.InMemoryEventStore;
 import java.time.Clock;
 import java.time.Duration;
@@ -46,6 +47,7 @@ class EventPipelineConcurrencyTest {
 
     private final List<ExecutorService> pools = new ArrayList<>();
     private final DeadLetterQueue deadLetters = new DeadLetterQueue();
+    private final PipelineStats stats = new PipelineStats(Clock.systemUTC(), Duration.ofSeconds(60));
 
     @AfterEach
     void stopPools() {
@@ -61,7 +63,7 @@ class EventPipelineConcurrencyTest {
     private EventPipeline pipeline(int workers, EventProcessor processor) {
         // One attempt and no retries: these are the stage 2 ordering tests.
         return new EventPipeline(pool(workers), ManualRetryTimer.immediate(), processor,
-                new RetryPolicy(1, Duration.ZERO, 0, new Random(1)), deadLetters, Clock.systemUTC(),
+                new RetryPolicy(1, Duration.ZERO, 0, new Random(1)), deadLetters, stats, Clock.systemUTC(),
                 Integer.MAX_VALUE);
     }
 

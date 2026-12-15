@@ -20,6 +20,7 @@ import com.engagement.pipeline.retry.ManualRetryTimer;
 import com.engagement.pipeline.retry.RetryPolicy;
 import com.engagement.pipeline.retry.RetryTimer;
 import com.engagement.pipeline.retry.ScheduledRetryTimer;
+import com.engagement.pipeline.stats.PipelineStats;
 import com.engagement.pipeline.store.InMemoryEventStore;
 import java.time.Clock;
 import java.time.Duration;
@@ -49,6 +50,7 @@ class RetryAndDlqTest {
     private final EventProcessor enriching =
             new EnrichingEventProcessor(new InMemoryTenantDirectory(Map.of("acme", CONFIG)), store);
     private final DeadLetterQueue deadLetters = new DeadLetterQueue();
+    private final PipelineStats stats = new PipelineStats(Clock.systemUTC(), Duration.ofSeconds(60));
     private final List<ExecutorService> pools = new ArrayList<>();
 
     @AfterEach
@@ -63,7 +65,7 @@ class RetryAndDlqTest {
     private EventPipeline pipeline(int workers, RetryTimer timer, EventProcessor processor, RetryPolicy policy) {
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         pools.add(pool);
-        return new EventPipeline(pool, timer, processor, policy, deadLetters, Clock.fixed(NOW, ZoneOffset.UTC), 1_000);
+        return new EventPipeline(pool, timer, processor, policy, deadLetters, stats, Clock.fixed(NOW, ZoneOffset.UTC), 1_000);
     }
 
     private static EngagementEvent event(String tenantId, String customerId, String eventId) {

@@ -1,0 +1,31 @@
+spring:
+  application:
+    name: event-pipeline
+  lifecycle:
+    # Above pipeline.shutdown-timeout, so Spring doesn't cut the pipeline's drain short.
+    timeout-per-shutdown-phase: 40s
+
+server:
+  shutdown: graceful
+
+pipeline:
+  workers: 4
+  max-pending: 10000
+  retry:
+    max-attempts: 3
+    first-wait: 200ms
+    max-extra: 0.2
+  simulated-failure-rate: 0.10
+  throughput-window: 60s
+  shutdown-timeout: 30s
+  demo:
+    # Demo tools let anyone make customers fail and generate traffic. Turn them off in production.
+    enabled: true
+    load-tenant: acme
+  tenants:
+    acme:
+      plan: PRO
+      region: eu-west
+    globex:
+      plan: FREE
+      region: us-east
