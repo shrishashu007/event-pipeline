@@ -1,0 +1,8 @@
+target/
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# The exercise brief is the company's document, kept locally only
+Assignment Doc/
