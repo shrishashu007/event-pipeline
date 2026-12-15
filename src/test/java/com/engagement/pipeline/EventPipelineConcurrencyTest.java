@@ -3,6 +3,7 @@ package com.engagement.pipeline;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.engagement.pipeline.dlq.DeadLetterQueue;
 import com.engagement.pipeline.lane.LaneKey;
 import com.engagement.pipeline.model.AcceptedEvent;
 import com.engagement.pipeline.model.Channel;
@@ -13,12 +14,16 @@ import com.engagement.pipeline.processing.EventProcessor;
 import com.engagement.pipeline.processing.InMemoryTenantDirectory;
 import com.engagement.pipeline.processing.Outcome;
 import com.engagement.pipeline.processing.ProcessingResult;
+import com.engagement.pipeline.retry.ManualRetryTimer;
+import com.engagement.pipeline.retry.RetryPolicy;
 import com.engagement.pipeline.store.InMemoryEventStore;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -40,7 +45,7 @@ class EventPipelineConcurrencyTest {
     private static final TenantConfig CONFIG = new TenantConfig("PRO", "eu-west");
 
     private final List<ExecutorService> pools = new ArrayList<>();
-    private final List<String> failures = new ArrayList<>();
+    private final DeadLetterQueue deadLetters = new DeadLetterQueue();
 
     @AfterEach
     void stopPools() {
@@ -54,12 +59,9 @@ class EventPipelineConcurrencyTest {
     }
 
     private EventPipeline pipeline(int workers, EventProcessor processor) {
-        return new EventPipeline(pool(workers), processor,
-                (event, failure) -> {
-                    synchronized (failures) {
-                        failures.add(event.event().eventId() + ": " + failure.reason());
-                    }
-                },
+        // One attempt and no retries: these are the stage 2 ordering tests.
+        return new EventPipeline(pool(workers), ManualRetryTimer.immediate(), processor,
+                new RetryPolicy(1, Duration.ZERO, 0, new Random(1)), deadLetters, Clock.systemUTC(),
                 Integer.MAX_VALUE);
     }
 
@@ -159,7 +161,7 @@ class EventPipelineConcurrencyTest {
                 assertEquals(expected, actual, customer);
             }
         }
-        assertEquals(List.of(), failures);
+        assertEquals(List.of(), deadLetters.list());
     }
 
     @Test

@@ -4,6 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.engagement.pipeline.SubmitResult.Status;
+import com.engagement.pipeline.dlq.DeadLetter;
+import com.engagement.pipeline.dlq.DeadLetterQueue;
+import com.engagement.pipeline.dlq.FailureType;
 import com.engagement.pipeline.model.AcceptedEvent;
 import com.engagement.pipeline.model.Channel;
 import com.engagement.pipeline.model.EngagementEvent;
@@ -14,18 +17,23 @@ import com.engagement.pipeline.processing.EventProcessor;
 import com.engagement.pipeline.processing.InMemoryTenantDirectory;
 import com.engagement.pipeline.processing.Outcome;
 import com.engagement.pipeline.processing.ProcessingResult;
+import com.engagement.pipeline.retry.ManualRetryTimer;
+import com.engagement.pipeline.retry.RetryPolicy;
 import com.engagement.pipeline.store.InMemoryEventStore;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.time.ZoneOffset;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -36,14 +44,13 @@ class EventPipelineTest {
 
     private static final Duration WAIT = Duration.ofSeconds(10);
     private static final TenantConfig CONFIG = new TenantConfig("PRO", "eu-west");
+    private static final Instant NOW = Instant.parse("2026-12-14T10:15:31Z");
 
     private final InMemoryEventStore store = new InMemoryEventStore();
     private final EventProcessor enriching = new EnrichingEventProcessor(
             new InMemoryTenantDirectory(Map.of("acme", CONFIG, "globex", CONFIG)), store);
-    private final List<Failure> failures = new CopyOnWriteArrayList<>();
+    private final DeadLetterQueue deadLetters = new DeadLetterQueue();
     private final List<ExecutorService> pools = new ArrayList<>();
-
-    private record Failure(String eventId, Outcome outcome, String reason) {}
 
     @AfterEach
     void stopPools() {
@@ -53,10 +60,10 @@ class EventPipelineTest {
     private EventPipeline pipeline(int workers, EventProcessor processor, int maxPending) {
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         pools.add(pool);
-        return new EventPipeline(pool, processor,
-                (event, failure) -> failures.add(
-                        new Failure(event.event().eventId(), failure.outcome(), failure.reason())),
-                maxPending);
+        // One attempt and no retries: these are the stage 2 tests. Retries are tested in RetryAndDlqTest.
+        return new EventPipeline(pool, ManualRetryTimer.immediate(), processor,
+                new RetryPolicy(1, Duration.ZERO, 0, new Random(1)), deadLetters,
+                Clock.fixed(NOW, ZoneOffset.UTC), maxPending);
     }
 
     private static EngagementEvent event(String tenantId, String customerId, String eventId) {
@@ -237,11 +244,11 @@ class EventPipelineTest {
 
         assertEquals(List.of(Outcome.SAVED, Outcome.DUPLICATE), outcomes);
         assertEquals(List.of("evt-1"), storedIds("acme", "cust-42"));
-        assertEquals(List.of(), failures);
+        assertEquals(List.of(), deadLetters.list());
     }
 
     @Test
-    @DisplayName("R12: an unknown tenant reaches the handler as PERMANENT_FAILURE, and the lane continues")
+    @DisplayName("R12: an unknown tenant goes to the DLQ as PERMANENT, and the lane continues")
     void unknownTenantIsReported() throws Exception {
         EventPipeline pipeline = pipeline(2, enriching, 100);
 
@@ -249,14 +256,15 @@ class EventPipelineTest {
         pipeline.submit(event("nobody", "cust-42", "evt-2"));
         awaitIdle(pipeline);
 
-        assertEquals(List.of("evt-1", "evt-2"), failures.stream().map(Failure::eventId).toList());
-        assertTrue(failures.stream().allMatch(f -> f.outcome() == Outcome.PERMANENT_FAILURE));
-        assertTrue(failures.get(0).reason().contains("nobody"));
+        List<DeadLetter> entries = deadLetters.list();
+        assertEquals(List.of("evt-1", "evt-2"), entries.stream().map(d -> d.event().event().eventId()).toList());
+        assertTrue(entries.stream().allMatch(d -> d.failureType() == FailureType.PERMANENT));
+        assertTrue(entries.get(0).reason().contains("nobody"));
         assertEquals(0, pipeline.openLaneCount());
     }
 
     @Test
-    @DisplayName("R13: a processor that throws gives TEMPORARY_FAILURE, and the next event in the lane still runs")
+    @DisplayName("R13: a processor that throws is a TEMPORARY failure, and the next event in the lane still runs")
     void exceptionDoesNotStallTheLane() throws Exception {
         EventPipeline pipeline = pipeline(2, (event, attempt) -> {
             if (event.event().eventId().equals("evt-boom")) {
@@ -269,26 +277,11 @@ class EventPipelineTest {
         pipeline.submit(event("cust-42", "evt-2"));
         awaitIdle(pipeline);
 
-        assertEquals(1, failures.size());
-        assertEquals(Outcome.TEMPORARY_FAILURE, failures.get(0).outcome());
-        assertTrue(failures.get(0).reason().contains("simulated bug"));
+        List<DeadLetter> entries = deadLetters.list();
+        assertEquals(1, entries.size());
+        assertEquals(FailureType.TEMPORARY, entries.get(0).failureType());
+        assertTrue(entries.get(0).reason().contains("simulated bug"));
         assertEquals(List.of("evt-2"), storedIds("acme", "cust-42"));
-    }
-
-    @Test
-    @DisplayName("R13: a handler that throws doesn't stall the lane either")
-    void throwingHandlerDoesNotStallTheLane() throws Exception {
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        pools.add(pool);
-        EventPipeline pipeline = new EventPipeline(pool, enriching, (event, failure) -> {
-            throw new IllegalStateException("handler bug");
-        }, 100);
-
-        pipeline.submit(event("nobody", "cust-42", "evt-1"));
-        pipeline.submit(event("nobody", "cust-42", "evt-2"));
-
-        awaitIdle(pipeline);
-        assertEquals(0, pipeline.openLaneCount());
     }
 
     @Test

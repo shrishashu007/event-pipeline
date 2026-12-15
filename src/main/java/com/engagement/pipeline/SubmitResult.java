@@ -11,14 +11,16 @@ public record SubmitResult(Status status, long sequence) {
         /** Queued in its customer's lane. It will be processed later. */
         ACCEPTED,
         /** The pending-event limit was reached. Nothing was queued. */
-        FULL
+        FULL,
+        /** The pipeline is shutting down. Nothing was queued. */
+        SHUTTING_DOWN
     }
 
     public SubmitResult {
         if (status == Status.ACCEPTED && sequence < 1) {
             throw new IllegalArgumentException("an accepted event needs a sequence number");
         }
-        if (status == Status.FULL && sequence != 0) {
+        if (status != Status.ACCEPTED && sequence != 0) {
             throw new IllegalArgumentException("a rejected event has no sequence number");
         }
     }
@@ -29,5 +31,9 @@ public record SubmitResult(Status status, long sequence) {
 
     public static SubmitResult full() {
         return new SubmitResult(Status.FULL, 0);
+    }
+
+    public static SubmitResult shuttingDown() {
+        return new SubmitResult(Status.SHUTTING_DOWN, 0);
     }
 }
