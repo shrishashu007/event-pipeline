@@ -11,6 +11,7 @@ The core is plain Java 17. A thin Spring Boot layer adds HTTP, configuration and
 - [API](#api)
 - [Design](#design)
 - [Decisions and trade-offs](#decisions-and-trade-offs)
+- [Testing](#testing)
 - [Limits](#limits)
 - [Mapping to Kafka](#mapping-to-kafka)
 - [At production scale](#at-production-scale)
@@ -24,6 +25,8 @@ You need Java 17 or later. The Maven wrapper downloads Maven itself, and the app
 ```bash
 ./mvnw spring-boot:run
 ```
+
+With Maven installed, `mvn spring-boot:run` works the same way. It was checked with Maven 3.10.3.
 
 The server starts on port 8080. Stop it with Ctrl+C: it stops accepting events, finishes the pending ones (for up to 30 seconds), and only then stops the web server.
 
@@ -120,7 +123,7 @@ curl -X POST localhost:8080/demo/load -H 'Content-Type: application/json' -d '{"
 curl localhost:8080/stats
 ```
 
-Once nothing is moving, `accepted = processed + duplicates + queued + inFlight + dlqSize`. After the steps above, the run used to check this README gave `accepted` 1,054, `processed` 1,004, `duplicates` 50, `deadLettered` 1, `dlqSize` 0 and about 100 retries from the simulated failures.
+Once nothing is moving, `accepted = processed + duplicates + queued + inFlight + dlqSize`. After the steps above, the run used to check this README gave `accepted` 1,054, `processed` 1,004, `duplicates` 50, `deadLettered` 1, `dlqSize` 0 and between 80 and 110 retries from the simulated failures (the number changes from run to run, because the failures are random).
 
 ## API
 
@@ -173,6 +176,8 @@ POST /events → Lane (one per customer) → Worker pool → enrich → EventSto
 
 Checking for an empty queue and closing the lane happen under the same lock. Done in two steps, an event added in between would sit in a lane no worker will ever pick up (a lost wakeup, diagram D6). A test aims at exactly that gap, and fails every time when the step is split.
 
+**Why not one `BlockingQueue`.** A single shared queue feeding the workers would lose per-customer order: two workers could take one customer's events and finish them in either order. Fixed queues per worker (customer hashed to a worker) keep order but let one retrying customer hold up everyone on that worker. A lane per customer, an `ArrayDeque` guarded by a `ReentrantLock`, keeps order without that, and lets "the queue is empty" and "close the lane" happen in one locked step, which a `BlockingQueue` can't express. The workers are a plain `ExecutorService`, and retries wait on a `ScheduledExecutorService`.
+
 **One atomic step prevents duplicates.** The store saves with `putIfAbsent` keyed by `tenantId` + `eventId`, never "check, then insert". If it finds a record, the sequence number tells the event's own earlier record (it crashed after saving and ran again: counted once as processed) from another copy's (a duplicate).
 
 **Failures are counted, never stuck.** An unexpected exception counts as a temporary failure, so a lane can't be left with no worker. Temporary failures wait 200 ms, then 400 ms (plus up to 20%), and the third failure goes to the DLQ. Permanent failures, such as an unknown tenant, go there at once. The lane then carries on with the next event.
@@ -194,6 +199,37 @@ Checking for an empty queue and closing the lane happen under the same lock. Don
 | Retry timer instead of sleeping workers | A retry wait doesn't use up a worker | One more moving part: a scheduled executor |
 | Stats in the core, reported by the pipeline | Only the pipeline knows when an event starts, retries or finishes | The pipeline's constructor takes one more argument |
 | Events checked by hand from plain strings | One `400` can list every bad field, including `channel` and `timestamp` | A little more code than annotations |
+
+## Testing
+
+`./mvnw test` runs 126 tests. Most of the effort went into the places where a concurrency bug would hide, rather than into coverage.
+
+| What could go wrong | Test |
+|---|---|
+| One customer's events run out of order under load | `EventPipelineConcurrencyTest`: many customers on 8 workers, each customer's records checked against submission order |
+| Two events of one customer run at the same time | `EventPipelineConcurrencyTest`: counts how many of a customer's events are running at once; it must never exceed 1 |
+| An event added just as its lane closes is never picked up (D6) | `EventPipelineConcurrencyTest`: each producer waits until the worker has started its event, then adds the next one, aiming at the moment the lane closes |
+| Simultaneous copies of an event create two records | `InMemoryEventStoreConcurrencyTest`: many threads save one event at once |
+| A retrying customer blocks others, or a worker sleeps | `RetryAndDlqTest`: with one worker, B1 must run while A1 waits to retry |
+| A failure after saving creates a second record | `RetryAndDlqTest`: the retry finds its own record and counts once |
+| One DLQ entry is replayed twice | `ReplayTest`: 16 simultaneous replays, exactly one succeeds |
+| Shutdown drops pending events or stops in the wrong order | `ShutdownTest`, `PipelineLifecycleTest`, and a phase check against the web server |
+| The stats drift under load | `StatsInvariantTest`: 1,060 events on 4 workers with duplicates, random failures and DLQ events; every number checked exactly |
+| The pieces don't fit together over HTTP | `EndToEndTest`: the fail, inspect, fix and replay steps from [Try it](#try-it), against the real server |
+
+**Checking the tests themselves.** A concurrency test that passes proves little unless it fails when the code is wrong. Each one was run once against deliberately broken code, then the code was restored:
+
+| Broken on purpose | Result |
+|---|---|
+| Check, then insert, instead of `putIfAbsent` | The simultaneous-save test failed |
+| Hand the lane to the pool on every add, not just the first | "expected 1 but was 9" events of one customer running at once |
+| Check for empty and close the lane in two separate locked steps | The lane-closing test failed in every run (13 of 13) |
+| A worker sleeps through the retry wait | "B1 must run while A1 waits" |
+| Take a DLQ entry with a separate read and remove | The simultaneous-replay test failed in every run |
+| A dead-lettered event stays counted in `inFlight` | The stats test failed: "expected 0 but was 10" |
+| One counter updated with a plain read-then-write | The stats test failed 5 of 5 runs, losing 3 to 13 updates |
+
+No test guesses how long other threads take with a fixed `sleep`: threads are coordinated with latches, or a test checks a condition repeatedly, with a short pause between checks, until a time limit. Time, randomness and failures are passed in, so tests control them.
 
 ## Limits
 
@@ -225,7 +261,7 @@ The design that keeps the same guarantees across several instances is diagram D7
 
 - **HTTP instances** write each event to Kafka, keyed by `tenantId` + `customerId`, and return `202` only after Kafka confirms the write. Events then survive a crash.
 - **Worker instances** in one consumer group each own some partitions and run the same lanes inside. An instance commits its position only when every earlier event in the partition has finished.
-- **A shared database** with a unique constraint on `tenantId` + `eventId` replaces `putIfAbsent`. It still matters, because a crash or a moved partition delivers events again.
+- **Postgres** replaces the in-memory store. The swap stays behind the `EventStore` interface: `putIfAbsent` becomes `INSERT … ON CONFLICT (tenant_id, event_id) DO NOTHING`, and a conflict means the event is already stored, exactly as `ALREADY_SAVED` and `DUPLICATE` work now. The unique constraint still matters, because a crash or a moved partition delivers events again. Tenant settings would come from a table, cached in each instance.
 - **A dead-letter topic** replaces the in-memory DLQ, and a small tool replays from it.
 
 What still needs care: while a partition moves, a slow old owner may keep writing for a moment, so strict order also needs the database to reject writes from it (for example with a version number per customer). Adding partitions later can move a customer while older events sit in the old partition, so that needs planning. Beyond that: sign-in, per-tenant limits, metrics in Prometheus with alerts on DLQ growth and consumer lag, and paging on the read endpoints.
